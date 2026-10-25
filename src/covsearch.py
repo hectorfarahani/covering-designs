@@ -1,4 +1,5 @@
-"""GPU weighted local search for covering designs C(v,k,t): find nb k-subsets of {1..v} covering every t-subset.
+"""GPU weighted local search for covering designs C(v,k,t) and C(v,k,t,m): find nb k-subsets (blocks) of {1..v} such that
+every m-subset meets some block in at least t points (m = t, the default: every t-subset lies in a block).
 One module for every case: the search of covsearch_gpu_t64.py extended to v <= 127, with the speed-ups listed below.
 
 Move rule:
@@ -18,7 +19,11 @@ Speed-ups over covsearch_gpu_t64.py (same move rule):
   - score='block' (default for the focused move): each candidate block is scored in one pass (loss of every x from the
     block's t-subsets, gain of every y from its (t-1)-subsets) instead of once per removed point x. Identical scores and
     moves to score='point'; about 5-6x fewer counter lookups.
-Limits: 2 <= t <= 7; t < k < v <= 127; C(v,t) < 2^31; nb <= 4000. Coverage counters are int8 (overflow above 127 covers,
+m > t: the same focused move and block scoring on m-sets (q an uncovered m-set, swaps in the blocks meeting q most).
+  Removing x from block b uncovers M = P u O (P a t-subset of b with x, O outside b) when b is M's only cover and y is
+  not in O; adding y covers M = A u {y} u O (A a (t-1)-subset of b without x) when M was uncovered. Needs move='focused',
+  score='block'; m <= 8, m - t <= 3.
+Limits: 2 <= t <= m; t < k < v <= 127; C(v,m) < 2^31; nb <= 4000. Coverage counters are int8 (overflow above 127 covers,
 impossible for nb <= 127; checked otherwise, see run()). Every reported 'missing' is recounted from the blocks
 (on the GPU, independent of the kernel's counters); every complete design is also recounted on the CPU.
 
@@ -34,9 +39,11 @@ Usage
     import covsearch as CS
     P = CS.Problem(35, 11, 3)                       # move='focused' by default
     res = CS.run(P, R=2048, nb=52, dmin=16, seconds=60, seed=4)
+    P = CS.Problem(23, 11, 3, m=4)                  # C(23,11,3,4): every 4-set meets a block in >= 3 points
 CLI
     python covsearch.py 35 11 3 52 --dmin 16 --seconds 60 --seed 4 --start C35_11_3_53blocks.txt --start-kick 2,4
-    python covsearch.py --config run.json           # same keys as the CLI options (v, k, t, nb, dmin, ...)
+    python covsearch.py 23 11 3 7 --m 4 --seconds 60
+    python covsearch.py --config run.json           # same keys as the CLI options (v, k, t, nb, m, dmin, ...)
 Environment: see environment.yml (numpy + CuPy for CUDA 12)."""
 import os, glob, site, itertools, json, time, argparse, warnings
 for _sp in site.getsitepackages():
@@ -51,6 +58,9 @@ _KERNEL = r'''
 #define V  __V__
 #define K  __K__
 #define T  __T__
+#define MM __MM__
+#define MO (MM-T)
+#define NSO __NSO__
 #define NT __NT__
 #define NSUB __NSUB__
 #define BW __BW__
@@ -67,7 +77,12 @@ __shared__ int sBIN[(V+1)*BW];
 __shared__ int sDMN[V];
 __shared__ int sDMX[V];
 #if BLOCKSCORE
+#if MM > T
+__shared__ int sACC[WPB][K*(1+2*MM)];   // per warp: loss per position, loss with y in M per (y, position), gain correction per (y, position)
+__shared__ signed char sOUT[WPB][V];    // per warp: the points outside the current block
+#else
 __shared__ int sACC[WPB][K*(T+1)];   // per warp: loss per block position, then gain correction per (y, position)
+#endif
 #endif
 // per t-set state in one 4-byte word, so count and weight come in one memory read
 struct __align__(4) CWE { signed char c; unsigned char f; unsigned short w; };   // count, in-list flag, weight
@@ -83,6 +98,25 @@ __device__ __forceinline__ int rnkT(const int* a0){
   for(int i=1;i<T;i++){ int x=a[i]; int j=i-1; while(j>=0 && a[j]>x){ a[j+1]=a[j]; j--; } a[j+1]=x; }
   int r=0; for(int i=0;i<T;i++) r+=sBIN[a[i]*BW+i+1]; return r;
 }
+__device__ __forceinline__ int rnkM(const int* a0){
+  int a[MM]; for(int i=0;i<MM;i++) a[i]=a0[i];
+  for(int i=1;i<MM;i++){ int x=a[i]; int j=i-1; while(j>=0 && a[j]>x){ a[j+1]=a[j]; j--; } a[j+1]=x; }
+  int r=0; for(int i=0;i<MM;i++) r+=sBIN[a[i]*BW+i+1]; return r;
+}
+#if MM > T && BLOCKSCORE
+// out[0..V-K) = the points not in card (ascending); whole warp
+__device__ void build_out(const signed char* card, signed char* out, int lane){
+  int n=0;
+  for(int base=0; base<V; base+=32){
+    int p=base+lane; bool o=false;
+    if(p<V){ o=true; for(int e=0;e<K;e++) if(card[e]==p) o=false; }
+    unsigned bal=__ballot_sync(FULL,o);
+    if(o) out[n+__popc(bal&below(lane))]=(signed char)p;
+    n+=__popc(bal);
+  }
+  __syncwarp();
+}
+#endif
 // Keep only the uncovered entries of the list L[0..ln) (clear the flag of the dropped ones); bump: +1 weight on each kept one.
 __device__ int compact(int* L, int ln, CWE* E, bool bump, int lane){
   int w0=0;
@@ -98,7 +132,7 @@ __device__ int compact(int* L, int ln, CWE* E, bool bump, int lane){
 }
 extern "C" __global__ void wls(CWE* cw, int* ulist, int* uln_a, int* uovf_a,
     signed char* cards, int* deg, int* tabu, unsigned* rng, int* nunc_a, int* best_a, signed char* bestcards, int* itc,
-    const signed char* UNR, const unsigned char* SUB, const unsigned char* POSK, const unsigned char* SUBK,
+    const signed char* UNR, const unsigned char* SUB, const unsigned char* POSK, const unsigned char* SUBK, const unsigned char* SUBO,
     const int* DMN, const int* DMX, int R, int nb, int steps, int tenure)
 {
   for(int i=threadIdx.x;i<(V+1)*BW;i+=blockDim.x) sBIN[i]=BIN[i];
@@ -146,27 +180,63 @@ extern "C" __global__ void wls(CWE* cw, int* ulist, int* uln_a, int* uovf_a,
       if (k>=pre-cz && k<pre){ int j=k-(pre-cz); for(int i=lane;i<NT;i+=32){ if(E[i].c==0){ if(j==0){q=i;break;} j--; } } }
       unsigned bal=__ballot_sync(FULL,q>=0); q=__shfl_sync(FULL,q,__ffs(bal)-1);
     }
-    int qp[T]; for(int i=0;i<T;i++) qp[i]=UNR[T*q+i];
+    int qp[MM]; for(int i=0;i<MM;i++) qp[i]=UNR[MM*q+i];
     int bestd=0x7fffffff, bb=-1,bx=-1,by=-1, ties=0;
 #if FOCUSED
     // focused move: only blocks with maximal overlap with q; lanes share the subset loop
     int myov=-1;
-    for(int bb2=lane; bb2<nb; bb2+=32){ const signed char* cd=KD+bb2*K; int o=0; for(int e=0;e<K;e++) for(int i=0;i<T;i++) if(cd[e]==qp[i]) o++; if(o>myov) myov=o; }
+    for(int bb2=lane; bb2<nb; bb2+=32){ const signed char* cd=KD+bb2*K; int o=0; for(int e=0;e<K;e++) for(int i=0;i<MM;i++) if(cd[e]==qp[i]) o++; if(o>myov) myov=o; }
     int maxov=myov; for(int o=16;o>0;o>>=1) maxov=max(maxov,__shfl_xor_sync(FULL,maxov,o));
     // candidate blocks (overlap == maxov): each lane tests one block of every 32, then the warp visits the
     // candidates in ascending order (same order, so same tie-breaks, as testing every block on every lane)
     for(int base=0; base<nb; base+=32){
      int bl=base+lane; bool cnd=false;
-     if(bl<nb){ const signed char* cd=KD+bl*K; int o=0; for(int e=0;e<K;e++) for(int i=0;i<T;i++) if(cd[e]==qp[i]) o++; cnd=(o==maxov && o<T); }
+     if(bl<nb){ const signed char* cd=KD+bl*K; int o=0; for(int e=0;e<K;e++) for(int i=0;i<MM;i++) if(cd[e]==qp[i]) o++; cnd=(o==maxov && o<T); }
      unsigned cmask=__ballot_sync(FULL,cnd);
      while(cmask){
       int b2=base+__ffs(cmask)-1; cmask&=cmask-1;
       const signed char* card=KD+b2*K;
-      bool inb[T]; for(int i=0;i<T;i++) inb[i]=false;
-      for(int e=0;e<K;e++){ int pc=card[e]; for(int i=0;i<T;i++) if(pc==qp[i]) inb[i]=true; }
-      int ys[T]; int ny=0; for(int i=0;i<T;i++) if(!inb[i] && D[qp[i]]<sDMX[qp[i]]) ys[ny++]=qp[i];
+      bool inb[MM]; for(int i=0;i<MM;i++) inb[i]=false;
+      for(int e=0;e<K;e++){ int pc=card[e]; for(int i=0;i<MM;i++) if(pc==qp[i]) inb[i]=true; }
+      int ys[MM]; int ny=0; for(int i=0;i<MM;i++) if(!inb[i] && D[qp[i]]<sDMX[qp[i]]) ys[ny++]=qp[i];
       if(ny==0) continue;
-#if BLOCKSCORE
+#if BLOCKSCORE && MM > T
+      // m > t, one pass over the block. M = P u O, P a t-subset of the block, O an (m-t)-subset of the points outside:
+      // if only this block covers M, removing x in P uncovers M unless y in O (then M keeps t points of the block).
+      // M = A u {y} u O, A a (t-1)-subset of the block, O outside and without y: if M is uncovered, adding y covers it
+      // unless x in A. loss(x,y) = LS[x] - LY[y][x], gain(x,y) = gt[y] - GS[y][x].
+      int* LS=sACC[threadIdx.x>>5]; int* LY=LS+K; int* GS=LY+MM*K;
+      signed char* OUT=sOUT[threadIdx.x>>5];
+      for(int i=lane;i<K*(1+2*MM);i+=32) LS[i]=0;
+      build_out(card,OUT,lane);
+      int gt[MM]; for(int j=0;j<MM;j++) gt[j]=0;
+      {
+        int a[MM];
+        for(int p=lane;p<NPOS*NSO;p+=32){
+          const unsigned char* ps=POSK+T*(p/NSO); const unsigned char* os=SUBO+MO*(p%NSO);
+          for(int i=0;i<T;i++) a[i]=card[ps[i]];
+          for(int i=0;i<MO;i++) a[T+i]=OUT[os[i]];
+          CWE ex=E[rnkM(a)];
+          if(ex.c==1){
+            int wv=ex.w; for(int i=0;i<T;i++) atomicAdd(&LS[ps[i]],wv);
+            for(int j=0;j<ny;j++){ bool yin=false; for(int i=0;i<MO;i++) if(a[T+i]==ys[j]) yin=true;
+              if(yin) for(int i=0;i<T;i++) atomicAdd(&LY[j*K+ps[i]],wv); }
+          }
+        }
+        for(int j=0;j<ny;j++){
+          for(int p=lane;p<NSUBK*NSO;p+=32){
+            const unsigned char* ps=SUBK+(T-1)*(p/NSO); const unsigned char* os=SUBO+MO*(p%NSO);
+            bool yin=false; for(int i=0;i<MO;i++){ int o=OUT[os[i]]; a[T+i]=o; if(o==ys[j]) yin=true; }
+            if(yin) continue;
+            for(int i=0;i<T-1;i++) a[i]=card[ps[i]];
+            a[T-1]=ys[j];
+            CWE ey=E[rnkM(a)]; if(ey.c==0){ int wv=ey.w; gt[j]+=wv; for(int i=0;i<T-1;i++) atomicAdd(&GS[j*K+ps[i]],wv); }
+          }
+        }
+      }
+      for(int o2=16;o2>0;o2>>=1) for(int j=0;j<MM;j++) gt[j]+=__shfl_xor_sync(FULL,gt[j],o2);
+      __syncwarp();
+#elif BLOCKSCORE
       // one pass over the block: loss of every x from its t-subsets, gain of every y from its (t-1)-subsets
       // (gain of y with x removed = gain over all (t-1)-subsets minus those containing x). Same scores as below.
       int* LS=sACC[threadIdx.x>>5]; int* GS=LS+K;
@@ -193,11 +263,13 @@ extern "C" __global__ void wls(CWE* cw, int* ulist, int* uln_a, int* uovf_a,
       __syncwarp();
 #endif
       for(int xi=0; xi<K; xi++){
-        int x=card[xi]; bool inq=false; for(int i=0;i<T;i++) if(x==qp[i]) inq=true;
+        int x=card[xi]; bool inq=false; for(int i=0;i<MM;i++) if(x==qp[i]) inq=true;
         if(inq) continue;
         if(D[x]-1<sDMN[x]) continue;
-        int loss=0; int g[T]; for(int i=0;i<T;i++) g[i]=0;
-#if BLOCKSCORE
+        int loss=0; int g[MM]; int ly[MM]; for(int i=0;i<MM;i++){ g[i]=0; ly[i]=0; }
+#if BLOCKSCORE && MM > T
+        loss=LS[xi]; for(int j=0;j<ny;j++){ g[j]=gt[j]-GS[j*K+xi]; ly[j]=LY[j*K+xi]; }
+#elif BLOCKSCORE
         loss=LS[xi]; for(int j=0;j<ny;j++) g[j]=gt[j]-GS[j*K+xi];
 #else
         int rest[K-1]; int r=0; for(int e=0;e<K;e++) if(e!=xi) rest[r++]=card[e];
@@ -211,7 +283,7 @@ extern "C" __global__ void wls(CWE* cw, int* ulist, int* uln_a, int* uovf_a,
 #endif
         bool tb = TB[b2*V+x] > it;
         for(int j=0;j<ny;j++){
-          int d=loss-g[j];
+          int d=loss-ly[j]-g[j];
           if (tb && d>=0) continue;
           if (d<bestd){ bestd=d; bb=b2; bx=x; by=ys[j]; ties=1; }
           else if (d==bestd){ ties++; if(xs(sh)%ties==0){ bb=b2; bx=x; by=ys[j]; } }
@@ -268,7 +340,26 @@ extern "C" __global__ void wls(CWE* cw, int* ulist, int* uln_a, int* uovf_a,
     // apply the swap bx -> by in block bb; newly uncovered t-sets join the list
     signed char* card=KD+bb*K;
     int rest[K-1]; int r=0; for(int e=0;e<K;e++) if(card[e]!=bx) rest[r++]=card[e];
-    int dn=0; int a[T-1];
+    int dn=0;
+#if BLOCKSCORE && MM > T
+    // m-sets {bx} u A u O lose this block, {by} u A u O gain it: A a (t-1)-subset of the block without bx,
+    // O an (m-t)-subset of the points outside the block, without by
+    signed char* OUT=sOUT[threadIdx.x>>5];
+    build_out(card,OUT,lane);
+    int a[MM];
+    for(int base=0; base<NSUB*NSO; base+=32){
+      int tr=base+lane; int nw=-1;
+      if (tr<NSUB*NSO){
+        const unsigned char* ps=SUB+(T-1)*(tr/NSO); const unsigned char* os=SUBO+MO*(tr%NSO);
+        bool yin=false; for(int i=0;i<MO;i++){ int o=OUT[os[i]]; a[T+i]=o; if(o==by) yin=true; }
+        if(!yin){
+          for(int i=0;i<T-1;i++) a[i]=rest[ps[i]];
+          a[T-1]=bx; int ix=rnkM(a); CWE ex=E[ix]; int c=ex.c-1; E[ix].c=(signed char)c; if(c==0){ dn++; if(!ex.f) nw=ix; }
+          a[T-1]=by; int iy=rnkM(a); int cy=E[iy].c; if(cy==0) dn--; E[iy].c=(signed char)(cy+1);
+        }
+      }
+#else
+    int a[T-1];
     for(int base=0; base<NSUB; base+=32){
       int tr=base+lane; int nw=-1;
       if (tr<NSUB){
@@ -276,6 +367,7 @@ extern "C" __global__ void wls(CWE* cw, int* ulist, int* uln_a, int* uovf_a,
         int ix=rnk(a,bx); CWE ex=E[ix]; int c=ex.c-1; E[ix].c=(signed char)c; if(c==0){ dn++; if(!ex.f) nw=ix; }
         int iy=rnk(a,by); int cy=E[iy].c; if(cy==0) dn--; E[iy].c=(signed char)(cy+1);
       }
+#endif
       if (!ovf){
         unsigned bal=__ballot_sync(FULL,nw>=0);
         if (bal){
@@ -297,8 +389,25 @@ extern "C" __global__ void wls(CWE* cw, int* ulist, int* uln_a, int* uovf_a,
 }
 '''
 
+_MCOUNT = r'''
+extern "C" __global__ void mcount(const unsigned long long* bm, const signed char* UNR, signed char* out, int* mx,
+                                  int r0, int R, int nb, long long nt, int m, int t){
+  long long gid = (long long)blockIdx.x*blockDim.x + threadIdx.x; int c=0;
+  if (gid < (long long)R*nt){
+    int r = (int)(gid / nt); long long q = gid % nt;
+    unsigned long long q0=0, q1=0;
+    for(int i=0;i<m;i++){ int p=UNR[q*m+i]; if(p<64) q0|=1ull<<p; else q1|=1ull<<(p-64); }
+    const unsigned long long* B = bm + (size_t)(r0+r)*nb*2;
+    for(int b=0;b<nb;b++) if(__popcll(B[2*b]&q0)+__popcll(B[2*b+1]&q1) >= t) c++;
+    out[gid] = (signed char)c;   // wraps above 127, as the search kernel's counters; mx holds the exact maximum
+  }
+  for(int o=16;o>0;o>>=1) c=max(c,__shfl_xor_sync(0xffffffffu,c,o));
+  if ((threadIdx.x&31)==0) atomicMax(mx,c);
+}
+'''
+
 MOVES = ('focused', 'full')
-SCORES = ('block', 'point')   # swap scoring: once per candidate block (faster) or once per removed point (legacy)
+SCORES = ('block', 'point')   # swap scoring: once per candidate block (faster) or once per removed point
 NO_DMAX = 10**6
 
 
@@ -308,26 +417,32 @@ def per_point(x, v, default):
 
 
 class Problem:
-    """Tables, compiled kernel and exact CPU helpers for C(v, k, t)."""
-    def __init__(self, v, k, t, move='focused', list_cap=1 << 15, score='auto'):
+    """Tables, compiled kernel and exact CPU helpers for C(v, k, t) (m = t) or C(v, k, t, m)."""
+    def __init__(self, v, k, t, m=None, move='focused', list_cap=1 << 15, score='auto'):
+        m = t if m is None else m
         assert move in MOVES, f"move must be one of {MOVES}"
         if score == 'auto': score = 'block' if move == 'focused' else 'point'
         assert score in SCORES and not (score == 'block' and move == 'full'), "score='block' needs move='focused'"
+        assert m == t or (move == 'focused' and score == 'block'), "m > t needs move='focused', score='block'"
         self.score = score
-        assert 2 <= t <= 7 and t < k < v <= 127 and comb(v, t) < 2**31, "needs 2<=t<=7, t<k<v<=127, C(v,t) < 2^31"
-        self.v, self.k, self.t, self.nt, self.move = v, k, t, comb(v, t), move
+        assert 2 <= t <= 7 and t < k < v <= 127, "needs 2<=t<=7, t<k<v<=127"
+        assert t <= m <= 8 and m - t <= 3 and m - t <= v - k and comb(v, m) < 2**31, "needs t<=m<=8, m-t<=3, C(v,m) < 2^31"
+        self.v, self.k, self.t, self.m, self.nt, self.move = v, k, t, m, comb(v, m), move
         self.cap = int(min(self.nt, list_cap))
         rebuild = self.cap if self.cap >= self.nt else self.cap // 2
-        self.BW = t + 1
+        self.BW = m + 1
         self.BIN = np.array([[comb(a, c) if c <= a else 0 for c in range(self.BW)] for a in range(v + 1)], dtype=np.int32)
         self.SUB = np.array(list(itertools.combinations(range(k - 1), t - 1)), dtype=np.uint8)
         self.POS = np.array(list(itertools.combinations(range(k), t)), dtype=np.int64)
         self.SUBK = np.array(list(itertools.combinations(range(k), t - 1)), dtype=np.uint8)
-        Q = np.fromiter(itertools.chain.from_iterable(itertools.combinations(range(v), t)), dtype=np.int8,
-                        count=self.nt * t).reshape(self.nt, t)
-        self.UNR = np.zeros((self.nt, t), dtype=np.int8); self.UNR[self.rank(Q)] = Q
+        self.SUBO = (np.array(list(itertools.combinations(range(v - k), m - t)), dtype=np.uint8).reshape(-1, m - t)
+                     if m > t else np.zeros((1, 1), np.uint8))   # (m-t)-subsets of the points outside a block
+        Q = np.fromiter(itertools.chain.from_iterable(itertools.combinations(range(v), m)), dtype=np.int8,
+                        count=self.nt * m).reshape(self.nt, m)
+        self.UNR = np.zeros((self.nt, m), dtype=np.int8); self.UNR[self.rank(Q)] = Q; del Q
         code = _KERNEL
-        for key, val in dict(V=v, K=k, T=t, NT=self.nt, BW=self.BW, NSUB=len(self.SUB), CAP=self.cap, REBUILD=rebuild,
+        for key, val in dict(V=v, K=k, T=t, MM=m, NSO=len(self.SUBO), NT=self.nt, BW=self.BW, NSUB=len(self.SUB),
+                             CAP=self.cap, REBUILD=rebuild,
                              FOCUSED=int(move == 'focused'), BLOCKSCORE=int(score == 'block'),
                              NPOS=len(self.POS), NSUBK=len(self.SUBK)).items():
             code = code.replace(f'__{key}__', str(val))
@@ -338,19 +453,23 @@ class Problem:
         self.SUB_d = cp.asarray(np.ascontiguousarray(self.SUB.ravel()))
         self.POSK_d = cp.asarray(np.ascontiguousarray(self.POS.astype(np.uint8).ravel()))
         self.SUBK_d = cp.asarray(np.ascontiguousarray(self.SUBK.ravel()))
+        self.SUBO_d = cp.asarray(np.ascontiguousarray(self.SUBO.ravel()))
         self.BIN_d = cp.asarray(self.BIN); self.POS_d = cp.asarray(self.POS); self.COL_d = cp.arange(1, t + 1)
+        if m > t: self.mcount = cp.RawKernel(_MCOUNT, 'mcount')
 
     def bytes_per_search(self, nb):
         return self.nt * 4 + self.cap * 4 + nb * self.v * 4 + 2 * nb * self.k + 64
 
-    def max_searches(self, nb, budget=6e9, cap=2048):
-        """Largest R (multiple of 32, <= cap) whose GPU state fits in `budget` bytes."""
+    def max_searches(self, nb, budget=6e9, cap=1024):
+        """Largest R (multiple of 32, <= cap) whose GPU state fits in `budget` bytes. cap=1024: measured on C(47,15,3) at 51,
+        R=1024 ran 4.0 M moves/s against 2.0 M at 2048, 3.2 M at 512 and 1.5 M at 256 (RTX 4080, 64 MB L2)."""
         return max(32, int(min(cap, budget // self.bytes_per_search(nb))) // 32 * 32)
 
-    def rank(self, a):  # (..., t) ascending, 0-based -> colex rank
-        return sum(self.BIN[a[..., i], i + 1] for i in range(self.t))
+    def rank(self, a):  # (..., m) ascending, 0-based -> colex rank
+        return sum(self.BIN[a[..., i], i + 1] for i in range(self.m))
 
     def counts(self, cards):  # chunked to bound host memory; int16 counts
+        if self.m > self.t: return self._counts_m(cards)
         R = cards.shape[0]; out = np.empty((R, self.nt), np.int16)
         per = cards.shape[1] * len(self.POS) * 8 * 3 + self.nt * 8
         ch = max(1, int(3e8 // per))
@@ -360,9 +479,35 @@ class Problem:
             out[a:a + r] = np.bincount(idx.ravel(), minlength=r * self.nt).reshape(r, self.nt)
         return out
 
+    def _counts_m(self, cards, chunk=1 << 16):
+        """CPU, m > t: per m-set the number of blocks meeting it in >= t points (independent of the GPU code)."""
+        cards = np.asarray(cards); R, nb = cards.shape[:2]; out = np.empty((R, self.nt), np.int16)
+        inc = np.zeros((R, nb, self.v), np.uint8)
+        np.put_along_axis(inc, cards.astype(np.int64), 1, axis=2)
+        for a in range(0, self.nt, chunk):
+            M = self.UNR[a:a + chunk].astype(np.int64)                      # (c, m)
+            for r in range(R):
+                out[r, a:a + len(M)] = (inc[r][:, M].sum(2, dtype=np.int16) >= self.t).sum(0)
+        return out
+
+    def _counts_gpu_m(self, cards, max_elems=1 << 27):
+        cards = cp.asarray(cards).astype(cp.int64); R, nb = cards.shape[:2]
+        sh = cp.left_shift(cp.uint64(1), (cards % 64).astype(cp.uint64))
+        bm = cp.stack([cp.where(cards < 64, sh, cp.uint64(0)).sum(2, dtype=cp.uint64),
+                       cp.where(cards >= 64, sh, cp.uint64(0)).sum(2, dtype=cp.uint64)], axis=2)   # (R, nb, 2) masks
+        bm = cp.ascontiguousarray(bm)
+        out = cp.empty((R, self.nt), cp.int8); ch = max(1, max_elems // self.nt); mx = cp.zeros(1, cp.int32)
+        for a in range(0, R, ch):
+            r = min(ch, R - a); n = r * self.nt; o = out[a:a + r]
+            self.mcount(((n + 255) // 256,), (256,), (bm, self.UNR_d, o, mx, np.int32(a), np.int32(r), np.int32(nb),
+                                                       np.int64(self.nt), np.int32(self.m), np.int32(self.t)))
+        nunc = (out == 0).sum(1, dtype=cp.int32)
+        return out, nunc, int(mx[0])
+
     def counts_gpu(self, cards, max_elems=1 << 25):
         """GPU version of counts() for (R, nb, k) cards (numpy or CuPy) -> (int8 counts, uncovered per search, max count).
-        int8 wraps above 127 (as the kernel's counters); the returned max count is exact."""
+        int8 wraps above 127 (as the kernel's counters); the returned max count is exact (m = t)."""
+        if self.m > self.t: return self._counts_gpu_m(cards)
         cards = cp.asarray(cards); R, nb = cards.shape[:2]
         out = cp.empty((R, self.nt), cp.int8); nunc = cp.empty(R, cp.int32); mx = 0
         ch = max(1, max_elems // (nb * len(self.POS) * self.t))
@@ -376,6 +521,7 @@ class Problem:
         return out, nunc, mx
 
     def verify(self, blocks0):
+        if self.m > self.t: return int((self._counts_m(np.asarray(blocks0)[None])[0] == 0).sum())
         cov = set()
         for b in blocks0:
             cov.update(itertools.combinations(sorted(int(e) for e in b), self.t))
@@ -386,6 +532,7 @@ class Problem:
         return [tuple(int(x) for x in self.UNR[i]) for i in np.where(m == 0)[0]]
 
     def drop_one(self, blocks0):
+        assert self.m == self.t, 'drop_one needs m = t'
         c = np.asarray(blocks0); m = self.counts(c[None])[0]
         idx = self.rank(np.sort(c, axis=1)[:, self.POS])
         return (m[idx] == 1).sum(1)
@@ -508,7 +655,7 @@ class Swarm:
         threads = 128; blocks = (self.R * 32 + threads - 1) // threads
         self.P.kern((blocks,), (threads,), (self.cw, self.ulist, self.uln, self.uovf, self.cards, self.deg,
                     self.tabu, self.rng_d, self.nunc, self.best, self.bestcards, self.itc, self.P.UNR_d, self.P.SUB_d,
-                    self.P.POSK_d, self.P.SUBK_d, self.DMN, self.DMX, np.int32(self.R), np.int32(self.nb), np.int32(steps), np.int32(self.tenure)))
+                    self.P.POSK_d, self.P.SUBK_d, self.P.SUBO_d, self.DMN, self.DMX, np.int32(self.R), np.int32(self.nb), np.int32(steps), np.int32(self.tenure)))
         cp.cuda.Device().synchronize()
 
 
@@ -567,7 +714,7 @@ def run(P, R, nb, dmin, seconds, seed, starts=None, start_labels=None, stall_s=6
                           missing=miss, gpu_missing=int(S.best_all[i]), cpu_checked=i in chk_set, kicks=int(S.kicks[i]),
                           solve_time_s=(None if np.isnan(first_solve[i]) else float(first_solve[i])),
                           blocks=[[int(e) + 1 for e in sorted(b)] for b in bl]))
-    return dict(params=dict(v=P.v, k=P.k, t=P.t, move=P.move, score=P.score, R=R, nb=nb, dmin=np.asarray(dmin).tolist(),
+    return dict(params=dict(v=P.v, k=P.k, t=P.t, m=P.m, move=P.move, score=P.score, R=R, nb=nb, dmin=np.asarray(dmin).tolist(),
                             dmax=None if dmax is None else np.asarray(dmax).tolist(), seconds=seconds, seed=seed,
                             stall_s=stall_s, tenure=tenure, kicks=kicks, start_kick=start_kick,
                             starts=starts if isinstance(starts, (str, type(None))) else 'given'),
@@ -589,7 +736,7 @@ def launch_plan(P, nb, dmin, R=None, budget=6e9, target_s=0.8, seed=0, **swarm_k
         if dt <= 0.5 or R <= 32: break
         del S; cp.get_default_memory_pool().free_all_blocks()
         R = max(32, R // 2 // 32 * 32)
-    return R, max(1, min(400, int(target_s / max(dt, 1e-4)))), S
+    return R, max(1, min(1000, int(target_s / max(dt, 1e-4)))), S
 
 
 def _ints(s):
@@ -599,10 +746,11 @@ def _ints(s):
 
 
 def main():
-    ap = argparse.ArgumentParser(description='GPU search for covering designs C(v,k,t) with nb blocks.')
+    ap = argparse.ArgumentParser(description='GPU search for covering designs C(v,k,t) or C(v,k,t,m) with nb blocks.')
     ap.add_argument('v', type=int, nargs='?'); ap.add_argument('k', type=int, nargs='?')
     ap.add_argument('t', type=int, nargs='?'); ap.add_argument('nb', type=int, nargs='?')
     ap.add_argument('--config', help='JSON file with any of the options below (command line wins)')
+    ap.add_argument('--m', type=int, default=None, help='m > t: every m-set must meet a block in >= t points (default m = t)')
     ap.add_argument('--dmin', default=None, help='degree floor: int or comma list per point (heuristic restriction)')
     ap.add_argument('--dmax', default=None, help='degree ceiling: int or comma list per point')
     ap.add_argument('--move', default=None, choices=MOVES)
@@ -619,13 +767,14 @@ def main():
     cfg = dict(dmin=0, move='focused', seconds=60.0, seed=1, start='balanced', stall_s=60.0, tenure=40)
     if a['config']: cfg.update({k.replace('-', '_'): v for k, v in json.load(open(a['config'])).items()})
     cfg.update({k: v for k, v in a.items() if v is not None})
-    v, k, t, nb = cfg['v'], cfg['k'], cfg['t'], cfg['nb']
+    v, k, t, nb = cfg['v'], cfg['k'], cfg['t'], cfg['nb']; m = cfg.get('m') or t
     dmin, dmax, kick = _ints(cfg['dmin']), _ints(cfg.get('dmax')), _ints(cfg.get('start_kick'))
-    P = Problem(v, k, t, move=cfg['move'], score=cfg.get('score', 'auto'))
+    P = Problem(v, k, t, m, move=cfg['move'], score=cfg.get('score', 'auto'))
+    name = f"C({v},{k},{t})" if m == t else f"C({v},{k},{t},{m})"
     R, ls, S = launch_plan(P, nb, dmin, cfg.get('R'), seed=cfg['seed'], tenure=cfg['tenure'], starts=cfg['start'],
                            dmax=dmax, start_kick=kick)
     ls = cfg.get('launch_steps') or ls
-    print(f"C({v},{k},{t}) nb={nb} move={P.move} score={P.score} R={R} launch_steps={ls} dmin={dmin} start={cfg['start']}", flush=True)
+    print(f"{name} nb={nb} move={P.move} score={P.score} R={R} launch_steps={ls} dmin={dmin} start={cfg['start']}", flush=True)
     res = run(P, R, nb, dmin, cfg['seconds'], cfg['seed'], starts=cfg['start'], stall_s=cfg['stall_s'],
               launch_steps=ls, dmax=dmax, start_kick=kick, tenure=cfg['tenure'], log_every=1e9, swarm=S)
     sols = [f for f in res['final'] if f['missing'] == 0]
@@ -636,7 +785,7 @@ def main():
         os.makedirs(cfg['save_dir'], exist_ok=True)
         for j, f in enumerate(sols[:5]):
             assert P.verify(to0(f['blocks'])) == 0
-            p = os.path.join(cfg['save_dir'], f"C{v}_{k}_{t}_{nb}blocks" + (f"_{j}" if j else "") + ".txt")
+            p = os.path.join(cfg['save_dir'], f"C{v}_{k}_{t}" + (f"_{m}" if m > t else "") + f"_{nb}blocks" + (f"_{j}" if j else "") + ".txt")
             open(p, 'w').write('\n'.join(' '.join(map(str, b)) for b in f['blocks']) + '\n'); print('saved', p)
     if cfg.get('out'):
         json.dump(res, open(cfg['out'], 'w'))
