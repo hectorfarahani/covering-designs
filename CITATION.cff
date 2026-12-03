@@ -7,9 +7,10 @@ authors:
     email: research@hossein.pro
     website: https://hossein.pro
     orcid: "https://orcid.org/0009-0005-0297-8082"
-version: 1.5.0
-date-released: 2026-10-25
-license: [MIT, CC-BY-4.0]
+version: 1.5.1
+date-released: 2026-12-03
+license: MIT
+abstract: "Twenty-three improved upper bounds on covering numbers C(v,k,t), found with a GPU-parallel weighted local search, together with a stand-alone verifier and the search code. Licences: the designs (records/) and the documentation are CC BY 4.0; the code (verify.py, src/, tests/) is MIT. See LICENSE."
 repository-code: "https://github.com/hectorfarahani/covering-designs"
 type: software
 keywords: [covering design, combinatorics, upper bound, local search, GPU, CUDA]

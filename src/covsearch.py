@@ -462,7 +462,7 @@ class Problem:
 
     def max_searches(self, nb, budget=6e9, cap=1024):
         """Largest R (multiple of 32, <= cap) whose GPU state fits in `budget` bytes. cap=1024: measured on C(47,15,3) at 51,
-        R=1024 ran 4.0 M moves/s against 2.0 M at 2048, 3.2 M at 512 and 1.5 M at 256 (RTX 4080, 64 MB L2)."""
+        R=1024 ran 4.0 M moves/s against 2.0 M at 2048, 3.2 M at 512 and 1.5 M at 256 (single consumer NVIDIA GPU)."""
         return max(32, int(min(cap, budget // self.bytes_per_search(nb))) // 32 * 32)
 
     def rank(self, a):  # (..., m) ascending, 0-based -> colex rank

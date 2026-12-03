@@ -21,7 +21,7 @@ lies in at least one block. C(v,k,t) is the smallest possible number of blocks.
   C(58,11,2) ≤ 36 (previously 37), C(61,11,2) ≤ 39 (previously 40), C(63,12,2) ≤ 36 (previously 37),
   C(71,16,2) ≤ 26 (previously 27) and C(76,14,2) ≤ 38 (previously 39). The previous records had stood for 14 to 30 years (see Results).
 - **An open, reproducible GPU implementation** of weighting local search for covering designs: one complete search per
-  32-thread warp, thousands of searches in parallel on a single consumer GPU, every result recounted independently on the CPU.
+  32-thread warp, up to 2,048 searches in parallel on a single consumer GPU, every result recounted independently on the CPU.
   v1.2.0 adds `src/covsearch_gpu_t64.py`: designs on up to 64 points, with a focused move (see Method).
   v1.3.0 adds `src/covsearch.py`: the same search for up to 127 points, and faster (see Method).
   v1.5.0 extends `src/covsearch.py` to C(v,k,t,m) coverings (m > t).
@@ -58,7 +58,7 @@ to covering designs, and the new bounds it produced.
 | C(71,16,2) | **26** | 27 | Simple construction from (72,16,2) (LJCR, 2009) | 24 |
 | C(76,14,2) | **38** | 39 | Multiple of (38,7,2) covering (LJCR, 2009) | 36 |
 
-Previous best values as listed in the La Jolla Covering Repository archive (Zenodo record 19472830, v1.2, April 2026),
+Previous best values as listed in the La Jolla Covering Repository archive (Zenodo record 19735294, v1.2, April 2026),
 and checked against the live tables at coveringrepository.com on 2026-10-20, before upload (23, 26, 30 and 56 blocks).
 The first four designs have been listed in the live Covering Repository tables since 2026-10-20.
 C(30,12,3) and C(28,9,3) were added in v1.1.0.
@@ -187,17 +187,16 @@ verified independently with `verify.py`, which anyone can rerun.
 
 ## Data sources and credit
 
-Previous bounds: La Jolla Covering Repository, D. M. Gordon, archived on Zenodo (record 19472830, v1.2), CC BY 4.0, and the
+Previous bounds: La Jolla Covering Repository, D. M. Gordon, archived on Zenodo (record 19735294, v1.2), CC BY 4.0, and the
 live Covering Repository tables (coveringrepository.com). No previous designs were used as input. Each search starts from random blocks and is then improved by the directed
 local search described under Method.
 
 ## Licence
 
 Designs and documentation: CC BY 4.0. Code: MIT. See `LICENSE`.
-
 ## Citation
 
-Farahani, H. (2026). covering-designs: new covering designs by GPU-parallel weighted local search (v1.5.0).
+Farahani, H. (2026). covering-designs: new covering designs by GPU-parallel weighted local search (v1.5.1).
 Zenodo. https://doi.org/10.5281/zenodo.23489072
 
 Version 1.0.0 (C(29,17,4) and C(32,18,4) only): https://doi.org/10.5281/zenodo.23489073
